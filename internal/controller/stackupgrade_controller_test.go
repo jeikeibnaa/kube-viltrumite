@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -378,6 +379,7 @@ func TestReconcile_Upgrading_LastStep_SetsSucceeded(t *testing.T) {
 func TestReconcile_FinalPhases(t *testing.T) {
 	for _, phase := range []kubeviltrumitev1alpha1.UpgradePhase{
 		kubeviltrumitev1alpha1.UpgradePhaseSucceeded,
+		kubeviltrumitev1alpha1.UpgradePhaseFailed,
 		kubeviltrumitev1alpha1.UpgradePhaseRolledBack,
 	} {
 		t.Run(string(phase), func(t *testing.T) {
@@ -407,6 +409,101 @@ func TestReconcile_FinalPhases(t *testing.T) {
 			}
 			if writes != 0 || len(upgrader.steps) != 0 {
 				t.Errorf("%d status writes and steps %+v, want none", writes, upgrader.steps)
+			}
+		})
+	}
+}
+
+// TestReconcile_Router checks that only a plain Helm release is executed: a
+// raw install, or a release Flux or Argo CD owns, ends the plan in Failed with
+// its own reason before any step runs, and Failed stays Failed.
+func TestReconcile_Router(t *testing.T) {
+	withSource := func(tool kubeviltrumitev1alpha1.ToolUpgradeSpec, source string) kubeviltrumitev1alpha1.ToolUpgradeSpec {
+		tool.Source = source
+		return tool
+	}
+	tests := []struct {
+		name   string
+		tools  []kubeviltrumitev1alpha1.ToolUpgradeSpec
+		phase  kubeviltrumitev1alpha1.UpgradePhase
+		reason string
+		text   string
+	}{
+		{"raw", []kubeviltrumitev1alpha1.ToolUpgradeSpec{withSource(helmTool("cert-manager", "1.17.0", "1.18.0", "v1.18.0"), "raw")},
+			kubeviltrumitev1alpha1.UpgradePhaseApproved, "NotHelmManaged", "manual upgrade required"},
+		{"fluxcd", []kubeviltrumitev1alpha1.ToolUpgradeSpec{withSource(helmTool("external-secrets", "0.9.0", "0.10.0", "0.10.0"), "fluxcd")},
+			kubeviltrumitev1alpha1.UpgradePhaseApproved, "GitOpsManaged", "fluxcd"},
+		{"argocd", []kubeviltrumitev1alpha1.ToolUpgradeSpec{withSource(helmTool("argo-cd", "2.14.1", "3.3.2", "9.0.0"), "argocd")},
+			kubeviltrumitev1alpha1.UpgradePhaseApproved, "GitOpsManaged", "argocd"},
+		{"second step raw, nothing runs", []kubeviltrumitev1alpha1.ToolUpgradeSpec{
+			helmTool("vault", "1.14.0", "2.0.4", "0.34.1"),
+			withSource(helmTool("cert-manager", "1.17.0", "1.18.0", "v1.18.0"), "raw")},
+			kubeviltrumitev1alpha1.UpgradePhaseApproved, "NotHelmManaged", "cert-manager"},
+		{"raw step reached while upgrading", []kubeviltrumitev1alpha1.ToolUpgradeSpec{withSource(helmTool("cert-manager", "1.17.0", "1.18.0", "v1.18.0"), "raw")},
+			kubeviltrumitev1alpha1.UpgradePhaseUpgrading, "NotHelmManaged", "manual upgrade required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upgrade := newUpgrade(kubeviltrumitev1alpha1.StackUpgradeSpec{Approved: true, Tools: tt.tools},
+				kubeviltrumitev1alpha1.StackUpgradeStatus{Phase: tt.phase})
+			r := newUpgradeReconciler(t, upgrade, interceptor.Funcs{})
+			upgrader := successUpgrader()
+			r.Executor = upgrader
+
+			for range 3 {
+				if res := reconcileOnce(t, r, "test", "default"); res != (ctrl.Result{}) {
+					t.Errorf("result %+v, want none", res)
+				}
+			}
+
+			got := getUpgrade(t, r, "test", "default")
+			if got.Status.Phase != kubeviltrumitev1alpha1.UpgradePhaseFailed {
+				t.Errorf("phase %q, want Failed", got.Status.Phase)
+			}
+			if !strings.Contains(got.Status.FailureReason, tt.text) {
+				t.Errorf("failureReason %q, want it to mention %q", got.Status.FailureReason, tt.text)
+			}
+			if cond := apimeta.FindStatusCondition(got.Status.Conditions, "Ready"); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tt.reason {
+				t.Errorf("Ready condition %+v, want False/%s", cond, tt.reason)
+			}
+			if len(upgrader.steps) != 0 {
+				t.Errorf("executor ran %+v, want no step", upgrader.steps)
+			}
+		})
+	}
+}
+
+// TestReconcile_Upgrading_Outcomes checks that a failed Helm upgrade that
+// Helm rolled back ends in RolledBack, and one it did not ends in Failed that
+// stays Failed, each with its own Ready reason.
+func TestReconcile_Upgrading_Outcomes(t *testing.T) {
+	tests := []struct {
+		name   string
+		result *executor.UpgradeResult
+		phase  kubeviltrumitev1alpha1.UpgradePhase
+		reason string
+	}{
+		{"rolled back", &executor.UpgradeResult{FailureReason: "timed out", RolledBack: true}, kubeviltrumitev1alpha1.UpgradePhaseRolledBack, "RolledBack"},
+		{"failed", &executor.UpgradeResult{FailureReason: "bad values"}, kubeviltrumitev1alpha1.UpgradePhaseFailed, "UpgradeFailed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upgrade := newUpgrade(kubeviltrumitev1alpha1.StackUpgradeSpec{
+				Approved: true,
+				Tools:    []kubeviltrumitev1alpha1.ToolUpgradeSpec{helmTool("vault", "1.14.0", "2.0.4", "0.34.1")},
+			}, kubeviltrumitev1alpha1.StackUpgradeStatus{Phase: kubeviltrumitev1alpha1.UpgradePhaseUpgrading, TotalSteps: 1})
+			r := newUpgradeReconciler(t, upgrade, interceptor.Funcs{})
+			r.Executor = &fakeUpgrader{result: tt.result}
+
+			reconcileOnce(t, r, "test", "default")
+			reconcileOnce(t, r, "test", "default")
+
+			got := getUpgrade(t, r, "test", "default")
+			if got.Status.Phase != tt.phase {
+				t.Errorf("phase %q, want %q", got.Status.Phase, tt.phase)
+			}
+			if cond := apimeta.FindStatusCondition(got.Status.Conditions, "Ready"); cond == nil || cond.Reason != tt.reason || cond.Status != metav1.ConditionFalse {
+				t.Errorf("Ready condition %+v, want False/%s", cond, tt.reason)
 			}
 		})
 	}
