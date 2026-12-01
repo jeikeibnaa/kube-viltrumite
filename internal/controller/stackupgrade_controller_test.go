@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -480,11 +481,13 @@ func TestReconcile_Upgrading_Outcomes(t *testing.T) {
 	tests := []struct {
 		name   string
 		result *executor.UpgradeResult
+		err    error
 		phase  kubeviltrumitev1alpha1.UpgradePhase
 		reason string
 	}{
-		{"rolled back", &executor.UpgradeResult{FailureReason: "timed out", RolledBack: true}, kubeviltrumitev1alpha1.UpgradePhaseRolledBack, "RolledBack"},
-		{"failed", &executor.UpgradeResult{FailureReason: "bad values"}, kubeviltrumitev1alpha1.UpgradePhaseFailed, "UpgradeFailed"},
+		{"executor error", nil, errors.New("release not found"), kubeviltrumitev1alpha1.UpgradePhaseFailed, "UpgradeError"},
+		{"rolled back", &executor.UpgradeResult{FailureReason: "timed out", RolledBack: true}, nil, kubeviltrumitev1alpha1.UpgradePhaseRolledBack, "RolledBack"},
+		{"failed", &executor.UpgradeResult{FailureReason: "bad values"}, nil, kubeviltrumitev1alpha1.UpgradePhaseFailed, "UpgradeFailed"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -493,7 +496,7 @@ func TestReconcile_Upgrading_Outcomes(t *testing.T) {
 				Tools:    []kubeviltrumitev1alpha1.ToolUpgradeSpec{helmTool("vault", "1.14.0", "2.0.4", "0.34.1")},
 			}, kubeviltrumitev1alpha1.StackUpgradeStatus{Phase: kubeviltrumitev1alpha1.UpgradePhaseUpgrading, TotalSteps: 1})
 			r := newUpgradeReconciler(t, upgrade, interceptor.Funcs{})
-			r.Executor = &fakeUpgrader{result: tt.result}
+			r.Executor = &fakeUpgrader{result: tt.result, err: tt.err}
 
 			reconcileOnce(t, r, "test", "default")
 			reconcileOnce(t, r, "test", "default")
@@ -504,6 +507,9 @@ func TestReconcile_Upgrading_Outcomes(t *testing.T) {
 			}
 			if cond := apimeta.FindStatusCondition(got.Status.Conditions, "Ready"); cond == nil || cond.Reason != tt.reason || cond.Status != metav1.ConditionFalse {
 				t.Errorf("Ready condition %+v, want False/%s", cond, tt.reason)
+			}
+			if cond := apimeta.FindStatusCondition(got.Status.Conditions, "Progressing"); cond == nil || cond.Status != metav1.ConditionFalse {
+				t.Errorf("Progressing condition %+v, want False", cond)
 			}
 		})
 	}

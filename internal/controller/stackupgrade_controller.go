@@ -219,6 +219,13 @@ func route(step kubeviltrumitev1alpha1.ToolUpgradeSpec) (reason, message string)
 	}
 }
 
+// stopProgress marks the plan as no longer progressing, for a final phase.
+func stopProgress(upgrade *kubeviltrumitev1alpha1.StackUpgrade, reason string) {
+	apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
+		Type: "Progressing", Status: metav1.ConditionFalse, Reason: reason, Message: "the plan has stopped",
+	})
+}
+
 // failPlan ends the plan in Failed, a final phase, with a Ready=False reason.
 func (r *StackUpgradeReconciler) failPlan(ctx context.Context, upgrade *kubeviltrumitev1alpha1.StackUpgrade, reason, message string) (ctrl.Result, error) {
 	now := metav1.Now()
@@ -228,6 +235,7 @@ func (r *StackUpgradeReconciler) failPlan(ctx context.Context, upgrade *kubevilt
 	apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message,
 	})
+	stopProgress(upgrade, reason)
 	if err := r.Status().Update(ctx, upgrade); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -314,6 +322,7 @@ func (r *StackUpgradeReconciler) reconcileUpgrading(ctx context.Context, upgrade
 			Message:            err.Error(),
 			LastTransitionTime: metav1.Now(),
 		})
+		stopProgress(upgrade, "UpgradeError")
 		if statusErr := r.Status().Update(ctx, upgrade); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -334,6 +343,7 @@ func (r *StackUpgradeReconciler) reconcileUpgrading(ctx context.Context, upgrade
 		apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
 			Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: result.FailureReason,
 		})
+		stopProgress(upgrade, reason)
 		if statusErr := r.Status().Update(ctx, upgrade); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
