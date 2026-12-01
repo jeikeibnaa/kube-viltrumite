@@ -68,10 +68,8 @@ func (r *StackUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.reconcileApproved(ctx, &upgrade)
 	case kubeviltrumitev1alpha1.UpgradePhaseUpgrading:
 		return r.reconcileUpgrading(ctx, &upgrade)
-	case kubeviltrumitev1alpha1.UpgradePhaseFailed:
-		return r.reconcileFailed(ctx, &upgrade)
 	default:
-		// Succeeded and RolledBack are final: the plan is never carried out again.
+		// Succeeded, Failed and RolledBack are final: the plan is never carried out again.
 		return ctrl.Result{}, nil
 	}
 }
@@ -199,7 +197,59 @@ func (r *StackUpgradeReconciler) preflight(ctx context.Context, upgrade *kubevil
 	return false, ctrl.Result{}, nil
 }
 
+// Execution routes. Only a plain Helm release is upgraded by this operator;
+// every other source ends the plan in Failed before any step runs.
+const (
+	reasonNotHelmManaged = "NotHelmManaged"
+	reasonGitOpsManaged  = "GitOpsManaged"
+)
+
+// route says whether the operator may carry out a step; reason is empty for a
+// plain Helm release. A raw install has no Helm release to upgrade. A release
+// that Flux or Argo CD owns would be put back by that controller, so a
+// `helm upgrade` would only be reverted (until the PR mode of S42-44).
+func route(step kubeviltrumitev1alpha1.ToolUpgradeSpec) (reason, message string) {
+	switch step.Source {
+	case "helm":
+		return "", ""
+	case "fluxcd", "argocd":
+		return reasonGitOpsManaged, fmt.Sprintf("%s is managed by %s: a helm upgrade would be reverted by it; change its source of truth instead. Kube-Viltrumite only executes upgrades of plain Helm releases.", step.Name, step.Source)
+	default:
+		return reasonNotHelmManaged, fmt.Sprintf("%s is not Helm-managed (source %q): manual upgrade required. Kube-Viltrumite only executes upgrades of plain Helm releases.", step.Name, step.Source)
+	}
+}
+
+// stopProgress marks the plan as no longer progressing, for a final phase.
+func stopProgress(upgrade *kubeviltrumitev1alpha1.StackUpgrade, reason string) {
+	apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
+		Type: "Progressing", Status: metav1.ConditionFalse, Reason: reason, Message: "the plan has stopped",
+	})
+}
+
+// failPlan ends the plan in Failed, a final phase, with a Ready=False reason.
+func (r *StackUpgradeReconciler) failPlan(ctx context.Context, upgrade *kubeviltrumitev1alpha1.StackUpgrade, reason, message string) (ctrl.Result, error) {
+	now := metav1.Now()
+	upgrade.Status.Phase = kubeviltrumitev1alpha1.UpgradePhaseFailed
+	upgrade.Status.FailureReason = message
+	upgrade.Status.CompletedAt = &now
+	apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
+		Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message,
+	})
+	stopProgress(upgrade, reason)
+	if err := r.Status().Update(ctx, upgrade); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
 func (r *StackUpgradeReconciler) reconcileApproved(ctx context.Context, upgrade *kubeviltrumitev1alpha1.StackUpgrade) (ctrl.Result, error) {
+	// Check every step first, so a plan never upgrades some tools and then
+	// stops at one it cannot upgrade.
+	for _, tool := range upgrade.Spec.Tools {
+		if reason, message := route(tool); reason != "" {
+			return r.failPlan(ctx, upgrade, reason, message)
+		}
+	}
 	now := metav1.Now()
 	upgrade.Status.Phase = kubeviltrumitev1alpha1.UpgradePhaseUpgrading
 	upgrade.Status.StartedAt = &now
@@ -238,6 +288,9 @@ func (r *StackUpgradeReconciler) reconcileUpgrading(ctx context.Context, upgrade
 	}
 
 	step := upgrade.Spec.Tools[currentStep]
+	if reason, message := route(step); reason != "" {
+		return r.failPlan(ctx, upgrade, reason, message)
+	}
 
 	// Record the step before running it. The write fails with a conflict when
 	// this reconcile read a stale copy of the plan, such as one cached before
@@ -269,6 +322,7 @@ func (r *StackUpgradeReconciler) reconcileUpgrading(ctx context.Context, upgrade
 			Message:            err.Error(),
 			LastTransitionTime: metav1.Now(),
 		})
+		stopProgress(upgrade, "UpgradeError")
 		if statusErr := r.Status().Update(ctx, upgrade); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -282,6 +336,14 @@ func (r *StackUpgradeReconciler) reconcileUpgrading(ctx context.Context, upgrade
 			upgrade.Status.Phase = kubeviltrumitev1alpha1.UpgradePhaseFailed
 		}
 		upgrade.Status.FailureReason = result.FailureReason
+		reason := "UpgradeFailed"
+		if result.RolledBack {
+			reason = "RolledBack"
+		}
+		apimeta.SetStatusCondition(&upgrade.Status.Conditions, metav1.Condition{
+			Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: result.FailureReason,
+		})
+		stopProgress(upgrade, reason)
 		if statusErr := r.Status().Update(ctx, upgrade); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -319,16 +381,6 @@ func helmStep(step kubeviltrumitev1alpha1.ToolUpgradeSpec) planner.UpgradeStep {
 		}
 	}
 	return s
-}
-
-func (r *StackUpgradeReconciler) reconcileFailed(ctx context.Context, upgrade *kubeviltrumitev1alpha1.StackUpgrade) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-	logger.Info("upgrade failed, would rollback")
-	upgrade.Status.Phase = kubeviltrumitev1alpha1.UpgradePhaseRolledBack
-	if err := r.Status().Update(ctx, upgrade); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
