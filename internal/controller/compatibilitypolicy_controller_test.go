@@ -407,15 +407,15 @@ func TestPolicyReconcile_DiscoveryReport(t *testing.T) {
 	res, got := reconcilePolicy(t, r, policy)
 
 	// riskTolerance is unset, so HIGH: each tool is offered its newest
-	// knowledge-base entry, with that entry's own risk.
+	// knowledge-base entry, with the risk of the whole path to it.
 	want := kubeviltrumitev1alpha1.CompatibilityPolicyStatus{
 		Mode: "discovery",
 		Tools: []kubeviltrumitev1alpha1.TrackedToolStatus{
 			{Name: "argo-cd", Installed: true, Source: "argocd", Namespace: "argocd", Message: "installed version unknown"},
 			{Name: "cert-manager", Installed: true, InstalledVersion: "v1.14.0", Source: "raw", Namespace: "cert-manager",
-				UpgradeAvailable: true, RecommendedVersion: "1.21.0", Risk: ai.RiskMedium, Message: "upgrade available"},
+				UpgradeAvailable: true, RecommendedVersion: "1.21.0", Risk: ai.RiskHigh, Message: "upgrade available"},
 			{Name: "external-secrets", Installed: true, InstalledVersion: "v0.9.5", Source: "fluxcd", Namespace: "external-secrets",
-				UpgradeAvailable: true, RecommendedVersion: "2.11.0", Risk: ai.RiskLow, Message: "upgrade available"},
+				UpgradeAvailable: true, RecommendedVersion: "2.11.0", Risk: ai.RiskHigh, Message: "upgrade available"},
 			{Name: "istio", Message: "not currently installed in cluster"},
 			{Name: "prometheus-stack", Installed: true, InstalledVersion: "latest", Source: "raw", Namespace: "monitoring",
 				Message: `installed version "latest" not recognised`},
@@ -534,7 +534,7 @@ func TestPolicyReconcile_ToolStatus(t *testing.T) {
 			}},
 			want: kubeviltrumitev1alpha1.TrackedToolStatus{
 				Name: "prometheus-stack", Installed: true, InstalledVersion: "v0.66.0", Source: "helm", Namespace: "monitoring",
-				UpgradeAvailable: true, RecommendedVersion: "0.94.0", Risk: ai.RiskMedium, Message: "upgrade available",
+				UpgradeAvailable: true, RecommendedVersion: "0.94.0", Risk: ai.RiskHigh, Message: "upgrade available",
 			},
 		},
 		{
@@ -548,7 +548,7 @@ func TestPolicyReconcile_ToolStatus(t *testing.T) {
 			},
 			want: kubeviltrumitev1alpha1.TrackedToolStatus{
 				Name: "cert-manager", Installed: true, InstalledVersion: "v1.14.0", Source: "helm", Namespace: "cert-manager",
-				UpgradeAvailable: true, RecommendedVersion: "1.21.0", Risk: ai.RiskMedium, Message: "upgrade available",
+				UpgradeAvailable: true, RecommendedVersion: "1.21.0", Risk: ai.RiskHigh, Message: "upgrade available",
 			},
 		},
 		{
@@ -559,7 +559,7 @@ func TestPolicyReconcile_ToolStatus(t *testing.T) {
 			}},
 			want: kubeviltrumitev1alpha1.TrackedToolStatus{
 				Name: "argo-cd", Installed: true, InstalledVersion: "v2.8.4", Source: "argocd", Namespace: "argocd",
-				UpgradeAvailable: true, RecommendedVersion: "3.5.0", Risk: ai.RiskMedium, Message: "upgrade available",
+				UpgradeAvailable: true, RecommendedVersion: "3.5.0", Risk: ai.RiskHigh, Message: "upgrade available",
 			},
 		},
 		{
@@ -568,7 +568,7 @@ func TestPolicyReconcile_ToolStatus(t *testing.T) {
 			cluster: testCluster{objects: []client.Object{argoApplication("vault", "vault", "vault", "0.25.0")}},
 			want: kubeviltrumitev1alpha1.TrackedToolStatus{
 				Name: "vault", Installed: true, InstalledVersion: "1.14.0", Source: "argocd", Namespace: "vault",
-				UpgradeAvailable: true, RecommendedVersion: "2.0.4", Risk: ai.RiskLow, Message: "upgrade available",
+				UpgradeAvailable: true, RecommendedVersion: "2.0.4", Risk: ai.RiskHigh, Message: "upgrade available",
 			},
 		},
 		{
@@ -618,7 +618,8 @@ func TestPolicyReconcile_ToolStatus(t *testing.T) {
 // TestPolicyReconcile_RiskTolerance checks that the recommendation is the
 // newest version at or below riskTolerance, and that an unset tolerance means
 // HIGH. Istio's knowledge base above 1.25: 1.26.0 LOW, 1.27.0 HIGH, 1.28.0 and
-// 1.29.0 MEDIUM, 1.30.0 and 1.31.0 HIGH.
+// 1.29.0 MEDIUM, 1.30.0 and 1.31.0 HIGH. The risk of an upgrade is the highest
+// of every entry on the way, so 1.27.0 caps LOW and MEDIUM at 1.26.0.
 func TestPolicyReconcile_RiskTolerance(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -630,7 +631,7 @@ func TestPolicyReconcile_RiskTolerance(t *testing.T) {
 	}{
 		{"unset means HIGH", "", "1.25.0", "1.31.0", ai.RiskHigh, "upgrade available"},
 		{"LOW", ai.RiskLow, "1.25.0", "1.26.0", ai.RiskLow, "upgrade available"},
-		{"MEDIUM", ai.RiskMedium, "1.25.0", "1.29.0", ai.RiskMedium, "upgrade available"},
+		{"MEDIUM stops before the HIGH entry on the way", ai.RiskMedium, "1.25.0", "1.26.0", ai.RiskLow, "upgrade available"},
 		{"HIGH", ai.RiskHigh, "1.25.0", "1.31.0", ai.RiskHigh, "upgrade available"},
 		{"the only newer versions are riskier than the tolerance", ai.RiskMedium, "1.30.0", "", "", "up to date"},
 	}
@@ -661,8 +662,9 @@ func TestPolicyReconcile_RiskTolerance(t *testing.T) {
 	}
 }
 
-// autoplanCluster runs three tools with an upgrade available at each risk
-// level when riskTolerance is unset (HIGH): see autoplanPlans.
+// autoplanCluster runs three tools with an upgrade available when
+// riskTolerance is unset (HIGH): see autoplanPlans. Each path crosses a HIGH
+// entry, so each plan is HIGH.
 func autoplanCluster() testCluster {
 	return testCluster{
 		objects: []client.Object{
@@ -679,11 +681,11 @@ func autoplanCluster() testCluster {
 // autoplanCluster, by name.
 var autoplanPlans = map[string]kubeviltrumitev1alpha1.ToolUpgradeSpec{
 	"auto-cert-manager-1.21.0": {
-		Name: "cert-manager", CurrentVersion: "v1.12.0", TargetVersion: "1.21.0", Risk: ai.RiskMedium,
+		Name: "cert-manager", CurrentVersion: "v1.12.0", TargetVersion: "1.21.0", Risk: ai.RiskHigh,
 		Source: "raw", Namespace: "cert-manager",
 	},
 	"auto-external-secrets-2.11.0": {
-		Name: "external-secrets", CurrentVersion: "v0.9.5", TargetVersion: "2.11.0", Risk: ai.RiskLow,
+		Name: "external-secrets", CurrentVersion: "v0.9.5", TargetVersion: "2.11.0", Risk: ai.RiskHigh,
 		Source: "helm", Namespace: "external-secrets", ReleaseName: "external-secrets",
 		Chart: &kubeviltrumitev1alpha1.ChartRef{Name: "external-secrets", Version: "2.11.0", Repository: "https://charts.external-secrets.io"},
 	},
@@ -722,14 +724,12 @@ func TestPolicyReconcile_Autoplan(t *testing.T) {
 			autoplan: &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: false, MaxRisk: ai.RiskBlocking, AutoApprove: true},
 		},
 		{
-			name:      "maxRisk unset means LOW",
-			autoplan:  &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true},
-			wantPlans: []string{"auto-external-secrets-2.11.0"},
+			name:     "maxRisk unset means LOW: every plan here is HIGH",
+			autoplan: &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true},
 		},
 		{
-			name:      "maxRisk MEDIUM",
-			autoplan:  &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true, MaxRisk: ai.RiskMedium},
-			wantPlans: []string{"auto-cert-manager-1.21.0", "auto-external-secrets-2.11.0"},
+			name:     "maxRisk MEDIUM: every plan here is HIGH",
+			autoplan: &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true, MaxRisk: ai.RiskMedium},
 		},
 		{
 			name:      "maxRisk HIGH",
@@ -737,9 +737,9 @@ func TestPolicyReconcile_Autoplan(t *testing.T) {
 			wantPlans: []string{"auto-cert-manager-1.21.0", "auto-external-secrets-2.11.0", "auto-istio-1.31.0"},
 		},
 		{
-			name:      "autoApprove creates the plan approved",
-			autoplan:  &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true, MaxRisk: ai.RiskLow, AutoApprove: true},
-			wantPlans: []string{"auto-external-secrets-2.11.0"},
+			name:      "autoApprove creates the plans approved",
+			autoplan:  &kubeviltrumitev1alpha1.AutoplanConfig{Enabled: true, MaxRisk: ai.RiskHigh, AutoApprove: true},
+			wantPlans: []string{"auto-cert-manager-1.21.0", "auto-external-secrets-2.11.0", "auto-istio-1.31.0"},
 		},
 	}
 	for _, tc := range tests {
@@ -783,7 +783,7 @@ func TestPolicyReconcile_AutoplanIdempotent(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "auto-external-secrets-2.11.0", Namespace: policyNamespace},
 		Spec: kubeviltrumitev1alpha1.StackUpgradeSpec{
 			Tools: []kubeviltrumitev1alpha1.ToolUpgradeSpec{{
-				Name: "external-secrets", CurrentVersion: "v0.9.0", TargetVersion: "2.11.0", Risk: ai.RiskLow,
+				Name: "external-secrets", CurrentVersion: "v0.9.0", TargetVersion: "2.11.0", Risk: ai.RiskHigh,
 				Source: "helm", Namespace: "external-secrets", ReleaseName: "external-secrets",
 				Chart: &kubeviltrumitev1alpha1.ChartRef{Name: "external-secrets", Version: "2.11.0", Repository: "https://charts.external-secrets.io"},
 			}},
@@ -856,19 +856,19 @@ func TestPolicyReconcile_AutoplanInstallReference(t *testing.T) {
 	want := map[string]kubeviltrumitev1alpha1.ToolUpgradeSpec{
 		// The Application's repoURL; the release is named after the Application.
 		"auto-argo-cd-3.5.0": {
-			Name: "argo-cd", CurrentVersion: "v2.8.4", TargetVersion: "3.5.0", Risk: ai.RiskMedium,
+			Name: "argo-cd", CurrentVersion: "v2.8.4", TargetVersion: "3.5.0", Risk: ai.RiskHigh,
 			Source: "argocd", Namespace: "argocd", ReleaseName: "argo-cd",
 			Chart:     &kubeviltrumitev1alpha1.ChartRef{Name: "argo-cd", Version: "10.2.3", Repository: "https://charts.example.com"},
 			ManagedBy: &kubeviltrumitev1alpha1.ManagedByRef{Kind: "Application", Namespace: "argocd", Name: "argo-cd"},
 		},
 		// Raw: no release, no chart.
 		"auto-cert-manager-1.21.0": {
-			Name: "cert-manager", CurrentVersion: "v1.12.0", TargetVersion: "1.21.0", Risk: ai.RiskMedium,
+			Name: "cert-manager", CurrentVersion: "v1.12.0", TargetVersion: "1.21.0", Risk: ai.RiskHigh,
 			Source: "raw", Namespace: "cert-manager",
 		},
 		// The HelmRepository's url, not the knowledge base's.
 		"auto-external-secrets-2.11.0": {
-			Name: "external-secrets", CurrentVersion: "v0.9.5", TargetVersion: "2.11.0", Risk: ai.RiskLow,
+			Name: "external-secrets", CurrentVersion: "v0.9.5", TargetVersion: "2.11.0", Risk: ai.RiskHigh,
 			Source: "fluxcd", Namespace: "external-secrets", ReleaseName: "external-secrets-external-secrets",
 			Chart:     &kubeviltrumitev1alpha1.ChartRef{Name: "external-secrets", Version: "2.11.0", Repository: "https://charts.mirror.example.com/external-secrets"},
 			ManagedBy: &kubeviltrumitev1alpha1.ManagedByRef{Kind: "HelmRelease", Namespace: "flux-system", Name: "external-secrets"},
@@ -876,7 +876,7 @@ func TestPolicyReconcile_AutoplanInstallReference(t *testing.T) {
 		// Plain Helm records no repository: the knowledge base's. The chart
 		// is named unlike the tool, and its version unlike the app's.
 		"auto-prometheus-stack-0.94.0": {
-			Name: "prometheus-stack", CurrentVersion: "v0.66.0", TargetVersion: "0.94.0", Risk: ai.RiskMedium,
+			Name: "prometheus-stack", CurrentVersion: "v0.66.0", TargetVersion: "0.94.0", Risk: ai.RiskHigh,
 			Source: "helm", Namespace: "monitoring", ReleaseName: "kps",
 			Chart: &kubeviltrumitev1alpha1.ChartRef{
 				Name: "kube-prometheus-stack", Version: "91.0.0", Repository: "https://prometheus-community.github.io/helm-charts",
@@ -1247,23 +1247,23 @@ func TestEnvtestPolicyReconcile(t *testing.T) {
 		t.Fatalf("create policy: %v", err)
 	}
 	r := policyReconcilerFor(t, c, map[string][]*release.Release{
-		ns: {helmRelease("external-secrets", ns, "external-secrets", "0.9.5", "v0.9.5")},
+		ns: {helmRelease("external-secrets", ns, "external-secrets", "1.0.0", "v1.0.0")},
 	})
 
 	wantTools := []kubeviltrumitev1alpha1.TrackedToolStatus{
-		{Name: "external-secrets", Installed: true, InstalledVersion: "v0.9.5", Source: "helm", Namespace: ns,
-			UpgradeAvailable: true, RecommendedVersion: "2.11.0", Risk: ai.RiskLow, Message: "upgrade available"},
+		{Name: "external-secrets", Installed: true, InstalledVersion: "v1.0.0", Source: "helm", Namespace: ns,
+			UpgradeAvailable: true, RecommendedVersion: "1.3.1", Risk: ai.RiskLow, Message: "upgrade available"},
 		{Name: "vault", Installed: true, InstalledVersion: "1.14.0", Source: "raw", Namespace: ns,
-			UpgradeAvailable: true, RecommendedVersion: "2.0.4", Risk: ai.RiskLow, Message: "upgrade available"},
+			UpgradeAvailable: true, RecommendedVersion: "1.15.2", Risk: ai.RiskLow, Message: "upgrade available"},
 	}
 	wantPlans := map[string]kubeviltrumitev1alpha1.ToolUpgradeSpec{
-		"auto-external-secrets-2.11.0": {
-			Name: "external-secrets", CurrentVersion: "v0.9.5", TargetVersion: "2.11.0", Risk: ai.RiskLow,
+		"auto-external-secrets-1.3.1": {
+			Name: "external-secrets", CurrentVersion: "v1.0.0", TargetVersion: "1.3.1", Risk: ai.RiskLow,
 			Source: "helm", Namespace: ns, ReleaseName: "external-secrets",
-			Chart: &kubeviltrumitev1alpha1.ChartRef{Name: "external-secrets", Version: "2.11.0", Repository: "https://charts.external-secrets.io"},
+			Chart: &kubeviltrumitev1alpha1.ChartRef{Name: "external-secrets", Version: "1.3.1", Repository: "https://charts.external-secrets.io"},
 		},
-		"auto-vault-2.0.4": {
-			Name: "vault", CurrentVersion: "1.14.0", TargetVersion: "2.0.4", Risk: ai.RiskLow, Source: "raw", Namespace: ns,
+		"auto-vault-1.15.2": {
+			Name: "vault", CurrentVersion: "1.14.0", TargetVersion: "1.15.2", Risk: ai.RiskLow, Source: "raw", Namespace: ns,
 		},
 	}
 	planVersions := map[string]string{}

@@ -1009,26 +1009,53 @@ func TestLatestSafeVersion(t *testing.T) {
 		wantFound   bool
 	}{
 		{
-			// Argo CD 2.14.1 is low; everything above it is medium or high.
-			name:        "a riskier newest version is skipped for one within tolerance",
+			// 2.9.0 is low but 2.10.0 on the way is medium: the walk stops
+			// there, although the later 2.11.0 and 2.14.1 are low themselves.
+			name:        "a riskier entry on the way stops the walk",
 			tool:        "argo-cd",
 			current:     "v2.8.4",
 			tolerance:   ai.RiskLow,
-			wantVersion: "2.14.1",
+			wantVersion: "2.9.0",
 			wantRisk:    ai.RiskLow,
 			wantFound:   true,
 		},
 		{
-			// Only the target entry's risk counts: 2.8.4 → 3.5.0 is reported
-			// medium although 3.0.0 on the way is high. Multi-hop paths (S31)
-			// are to take the entries in between into account.
-			name:        "entries between the installed and the target version do not count",
+			// 3.0.0 is high, so 3.5.0 is out of reach at MEDIUM although its
+			// own entry is medium. The risk reported is the path's up to 2.14.1.
+			name:        "the target's own entry is not enough: the path counts",
 			tool:        "argo-cd",
 			current:     "v2.8.4",
 			tolerance:   ai.RiskMedium,
-			wantVersion: "3.5.0",
+			wantVersion: "2.14.1",
 			wantRisk:    ai.RiskMedium,
 			wantFound:   true,
+		},
+		{
+			name:        "the highest risk on the way is reported at HIGH",
+			tool:        "argo-cd",
+			current:     "v2.8.4",
+			tolerance:   ai.RiskHigh,
+			wantVersion: "3.5.0",
+			wantRisk:    ai.RiskHigh,
+			wantFound:   true,
+		},
+		{
+			// 1.17.0 is medium and 1.18.0 is high: from 1.16.0 only 1.17.0 is reachable.
+			name:        "MEDIUM stops before a HIGH entry",
+			tool:        "cert-manager",
+			current:     "1.16.0",
+			tolerance:   ai.RiskMedium,
+			wantVersion: "1.17.0",
+			wantRisk:    ai.RiskMedium,
+			wantFound:   true,
+		},
+		{
+			// 1.17.0 is not above itself and 1.18.0 is high: nothing is reachable.
+			name:      "MEDIUM with the next entry HIGH recommends nothing",
+			tool:      "cert-manager",
+			current:   "1.17.0",
+			tolerance: ai.RiskMedium,
+			wantFound: false,
 		},
 		{
 			// 1.21.2 is past the 1.21.0 entry, the last one.
@@ -1071,7 +1098,7 @@ func TestLatestSafeVersion(t *testing.T) {
 			tool:        "kube-prometheus-stack",
 			current:     "v0.66.0",
 			tolerance:   ai.RiskMedium,
-			wantVersion: "0.94.0",
+			wantVersion: "0.74.0",
 			wantRisk:    ai.RiskMedium,
 			wantFound:   true,
 		},
@@ -1105,6 +1132,43 @@ func TestLatestSafeVersion(t *testing.T) {
 			}
 			if risk != tc.wantRisk {
 				t.Errorf("risk=%q, want %q", risk, tc.wantRisk)
+			}
+		})
+	}
+}
+
+func TestPathRisk(t *testing.T) {
+	m := loadEmbedded(t)
+
+	tests := []struct {
+		name     string
+		tool     string
+		from, to string
+		want     ai.RiskLevel
+		wantErr  bool
+	}{
+		{name: "the highest entry on the way counts, not the target's", tool: "argo-cd", from: "2.8.4", to: "3.5.0", want: ai.RiskHigh},
+		{name: "a high entry mid-path", tool: "cert-manager", from: "1.17.0", to: "1.21.0", want: ai.RiskHigh},
+		{name: "a patch inside a minor crosses no entry", tool: "cert-manager", from: "1.17.2", to: "1.17.4", want: ai.RiskLow},
+		{name: "the installed entry itself is not crossed", tool: "cert-manager", from: "1.17.0", to: "1.17.4", want: ai.RiskLow},
+		{name: "a patch of a minor with an entry crosses that entry", tool: "cert-manager", from: "1.17.0", to: "1.18.3", want: ai.RiskHigh},
+		{name: "entry at the target is crossed", tool: "cert-manager", from: "1.16.0", to: "1.17.0", want: ai.RiskMedium},
+		{name: "downgrade crosses nothing", tool: "cert-manager", from: "1.21.0", to: "1.17.0", want: ai.RiskLow},
+		{name: "same version crosses nothing", tool: "cert-manager", from: "1.18.0", to: "1.18.0", want: ai.RiskLow},
+		{name: "v prefix and partial versions", tool: "cert-manager", from: "v1.17", to: "v1.21", want: ai.RiskHigh},
+		{name: "alias name", tool: "kube-prometheus-stack", from: "0.66.0", to: "0.94.0", want: ai.RiskHigh},
+		{name: "unknown tool", tool: "velero", from: "1.0.0", to: "1.1.0", wantErr: true},
+		{name: "unparsable from", tool: "cert-manager", from: "latest", to: "1.21.0", wantErr: true},
+		{name: "unparsable to", tool: "cert-manager", from: "1.17.0", to: "", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := m.PathRisk(tc.tool, tc.from, tc.to)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("PathRisk(%q, %q, %q) error = %v, wantErr %v", tc.tool, tc.from, tc.to, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("PathRisk(%q, %q, %q) = %q, want %q", tc.tool, tc.from, tc.to, got, tc.want)
 			}
 		})
 	}
@@ -1213,4 +1277,74 @@ func entry(overrides map[string]string) string {
 		}
 	}
 	return "  - " + strings.Join(lines, "\n    ") + "\n"
+}
+
+// blockingMatrix is a one-tool knowledge base with a blocking entry in the
+// middle; the shipped data has none.
+func blockingMatrix(t *testing.T) *Matrix {
+	t.Helper()
+	entry := func(version, chart, risk string) string {
+		return `  - app_version: "` + version + `"
+    chart_version: "` + chart + `"
+    source: "https://example.com/` + version + `"
+    min_kubernetes: "1.30"
+    risk_level: ` + risk + `
+    upgrade_notes: none
+`
+	}
+	doc := "tool: demo\nchart_repository: https://charts.example.com\nversions:\n" +
+		entry("1.0.0", "1.0.0", "low") +
+		entry("1.1.0", "1.1.0", "blocking") +
+		entry("1.2.0", "1.2.0", "low")
+	m, err := Load(fstest.MapFS{"demo.yaml": {Data: []byte(doc)}})
+	if err != nil {
+		t.Fatalf("Load(synthetic): %v", err)
+	}
+	return m
+}
+
+func TestPathRisk_Blocking(t *testing.T) {
+	m := blockingMatrix(t)
+
+	got, err := m.PathRisk("demo", "1.0.0", "1.2.0")
+	if err != nil {
+		t.Fatalf("PathRisk: %v", err)
+	}
+	if got != ai.RiskBlocking {
+		t.Errorf("PathRisk across a blocking entry = %q, want %q", got, ai.RiskBlocking)
+	}
+
+	// Even the highest tolerance stops before a blocking entry.
+	if rec, risk, found := m.LatestSafeVersion("demo", "1.0.0", ai.RiskHigh); found {
+		t.Errorf("LatestSafeVersion at HIGH = %q (%s), want nothing: 1.1.0 is blocking", rec, risk)
+	}
+	// Past the blocking entry the path is clear again.
+	rec, risk, found := m.LatestSafeVersion("demo", "1.1.0", ai.RiskLow)
+	if !found || rec != "1.2.0" || risk != ai.RiskLow {
+		t.Errorf("LatestSafeVersion from 1.1.0 = %q, %q, %v; want 1.2.0, LOW, true", rec, risk, found)
+	}
+}
+
+// LatestSafeVersion's risk is the path risk to its recommendation.
+func TestLatestSafeVersion_RiskIsPathRisk(t *testing.T) {
+	m := loadEmbedded(t)
+	for _, tool := range m.ListTools() {
+		for _, tolerance := range []ai.RiskLevel{ai.RiskLow, ai.RiskMedium, ai.RiskHigh} {
+			for _, from := range []string{"0.1.0", "1.5.0", "2.8.4"} {
+				t.Run(tool+"/"+string(tolerance)+"/"+from, func(t *testing.T) {
+					rec, risk, found := m.LatestSafeVersion(tool, from, tolerance)
+					if !found {
+						return
+					}
+					want, err := m.PathRisk(tool, from, rec)
+					if err != nil {
+						t.Fatalf("PathRisk: %v", err)
+					}
+					if risk != want {
+						t.Errorf("risk = %q, PathRisk = %q (%s -> %s)", risk, want, from, rec)
+					}
+				})
+			}
+		}
+	}
 }
