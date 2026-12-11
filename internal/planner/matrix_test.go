@@ -1278,3 +1278,73 @@ func entry(overrides map[string]string) string {
 	}
 	return "  - " + strings.Join(lines, "\n    ") + "\n"
 }
+
+// blockingMatrix is a one-tool knowledge base with a blocking entry in the
+// middle; the shipped data has none.
+func blockingMatrix(t *testing.T) *Matrix {
+	t.Helper()
+	entry := func(version, chart, risk string) string {
+		return `  - app_version: "` + version + `"
+    chart_version: "` + chart + `"
+    source: "https://example.com/` + version + `"
+    min_kubernetes: "1.30"
+    risk_level: ` + risk + `
+    upgrade_notes: none
+`
+	}
+	doc := "tool: demo\nchart_repository: https://charts.example.com\nversions:\n" +
+		entry("1.0.0", "1.0.0", "low") +
+		entry("1.1.0", "1.1.0", "blocking") +
+		entry("1.2.0", "1.2.0", "low")
+	m, err := Load(fstest.MapFS{"demo.yaml": {Data: []byte(doc)}})
+	if err != nil {
+		t.Fatalf("Load(synthetic): %v", err)
+	}
+	return m
+}
+
+func TestPathRisk_Blocking(t *testing.T) {
+	m := blockingMatrix(t)
+
+	got, err := m.PathRisk("demo", "1.0.0", "1.2.0")
+	if err != nil {
+		t.Fatalf("PathRisk: %v", err)
+	}
+	if got != ai.RiskBlocking {
+		t.Errorf("PathRisk across a blocking entry = %q, want %q", got, ai.RiskBlocking)
+	}
+
+	// Even the highest tolerance stops before a blocking entry.
+	if rec, risk, found := m.LatestSafeVersion("demo", "1.0.0", ai.RiskHigh); found {
+		t.Errorf("LatestSafeVersion at HIGH = %q (%s), want nothing: 1.1.0 is blocking", rec, risk)
+	}
+	// Past the blocking entry the path is clear again.
+	rec, risk, found := m.LatestSafeVersion("demo", "1.1.0", ai.RiskLow)
+	if !found || rec != "1.2.0" || risk != ai.RiskLow {
+		t.Errorf("LatestSafeVersion from 1.1.0 = %q, %q, %v; want 1.2.0, LOW, true", rec, risk, found)
+	}
+}
+
+// LatestSafeVersion's risk is the path risk to its recommendation.
+func TestLatestSafeVersion_RiskIsPathRisk(t *testing.T) {
+	m := loadEmbedded(t)
+	for _, tool := range m.ListTools() {
+		for _, tolerance := range []ai.RiskLevel{ai.RiskLow, ai.RiskMedium, ai.RiskHigh} {
+			for _, from := range []string{"0.1.0", "1.5.0", "2.8.4"} {
+				t.Run(tool+"/"+string(tolerance)+"/"+from, func(t *testing.T) {
+					rec, risk, found := m.LatestSafeVersion(tool, from, tolerance)
+					if !found {
+						return
+					}
+					want, err := m.PathRisk(tool, from, rec)
+					if err != nil {
+						t.Fatalf("PathRisk: %v", err)
+					}
+					if risk != want {
+						t.Errorf("risk = %q, PathRisk = %q (%s -> %s)", risk, want, from, rec)
+					}
+				})
+			}
+		}
+	}
+}
