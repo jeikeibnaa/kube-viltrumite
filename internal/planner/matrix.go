@@ -514,11 +514,45 @@ func (m *Matrix) ListTools() []string {
 	return names
 }
 
+// PathRisk returns the highest risk_level among the tool's entries crossed by
+// an upgrade from fromVersion to toVersion: those e with from < e.version <= to.
+// A patch upgrade inside a minor crosses no entry and is LOW. Returns an error
+// when the tool is unknown or either version does not parse.
+func (m *Matrix) PathRisk(tool, fromVersion, toVersion string) (ai.RiskLevel, error) {
+	tc, ok := m.tool(tool)
+	if !ok {
+		return "", fmt.Errorf("matrix: unknown tool %q", tool)
+	}
+	from, err := parseVersion(fromVersion)
+	if err != nil {
+		return "", fmt.Errorf("matrix: tool %q: current: %w", tool, err)
+	}
+	to, err := parseVersion(toVersion)
+	if err != nil {
+		return "", fmt.Errorf("matrix: tool %q: target: %w", tool, err)
+	}
+
+	path := ai.RiskLow
+	for i := range tc.Versions {
+		v := &tc.Versions[i]
+		if !v.version.GreaterThan(from) || v.version.GreaterThan(to) {
+			continue
+		}
+		if r := kbRiskLevels[v.RiskLevel]; riskOrder[r] > riskOrder[path] {
+			path = r
+		}
+	}
+	return path, nil
+}
+
 // LatestSafeVersion finds the highest app version of tool above currentVersion
-// whose risk level is at or below tolerance. Versions compare by full semver,
-// so a patch entry counts: 0.10.5 is above 0.10.0. Returns ("", "", false)
-// when the tool is unknown, currentVersion does not parse, or no version
-// qualifies.
+// that can be reached without crossing an entry riskier than tolerance. The
+// risk of an upgrade is the highest risk of every entry on the way (see
+// PathRisk), so a safe-looking newest entry behind a riskier one is not
+// recommended. The returned risk is that path risk. Versions compare by full
+// semver, so a patch entry counts: 0.10.5 is above 0.10.0. Returns
+// ("", "", false) when the tool is unknown, currentVersion does not parse, or
+// no version qualifies.
 func (m *Matrix) LatestSafeVersion(tool, currentVersion string, tolerance ai.RiskLevel) (string, ai.RiskLevel, bool) {
 	tc, ok := m.tool(tool)
 	if !ok {
@@ -530,24 +564,29 @@ func (m *Matrix) LatestSafeVersion(tool, currentVersion string, tolerance ai.Ris
 		return "", "", false
 	}
 
+	// Load guarantees ascending versions, so a running max over the entries
+	// above current is the path risk to each of them.
 	var best *VersionEntry
+	var bestRisk ai.RiskLevel
+	path := ai.RiskLow
 	for i := range tc.Versions {
 		v := &tc.Versions[i]
 		if !v.version.GreaterThan(current) {
 			continue
 		}
-		if !RiskAtOrBelow(kbRiskLevels[v.RiskLevel], tolerance) {
-			continue
+		if r := kbRiskLevels[v.RiskLevel]; riskOrder[r] > riskOrder[path] {
+			path = r
 		}
-		if best == nil || v.version.GreaterThan(best.version) {
-			best = v
+		if !RiskAtOrBelow(path, tolerance) {
+			break
 		}
+		best, bestRisk = v, path
 	}
 
 	if best == nil {
 		return "", "", false
 	}
-	return best.AppVersion, kbRiskLevels[best.RiskLevel], true
+	return best.AppVersion, bestRisk, true
 }
 
 // LatestVersion returns the highest app version in the matrix for the named tool.
