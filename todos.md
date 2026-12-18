@@ -3,7 +3,7 @@
 Roadmap to v1.0.0. One item = one Claude Code session. See `docs/HANDOFF.md` for the full scope of each session.
 
 ## Active
-- [ ] [v0.3.0] S29b — Helm write RBAC: an upgrade needs create/update/delete on release Secrets and every kind a chart renders (`secrets is forbidden` on kind, S27): decide between a broad ClusterRole and impersonating a per-plan ServiceAccount (Flux `serviceAccountName` style); Istio is several releases (base, istiod, gateways) but a plan records one (S27 review)
+- [ ] [v0.3.0] S29b — **Owner decision first: [ADR 0001](docs/adr/0001-helm-write-rbac.md), proposed, recommends B.** Helm write RBAC: an upgrade needs create/update/delete on release Secrets and every kind a chart renders (`secrets is forbidden` on kind, S27): decide between a broad ClusterRole and impersonating a per-plan ServiceAccount (Flux `serviceAccountName` style); Istio is several releases (base, istiod, gateways) but a plan records one (S27 review)
 - [ ] [v0.3.0] S30 — e2e on kind: helm-install old cert-manager -> plan -> approve -> upgraded; tag v0.3.0
 - [ ] [v0.4.0] S31 — Multi-hop upgrade paths (no minor skipping where KB requires it); an upgrade's risk is the highest risk of every KB entry it crosses (today only the target counts: cert-manager 1.17 → 1.21 reads MEDIUM though 1.18 is HIGH, S26 review), and a patch upgrade inside a minor does not carry the minor's risk
 - [ ] [v0.4.0] S32 — Cross-tool dependency ordering (topological sort from incompatible_with/requires)
